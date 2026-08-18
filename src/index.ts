@@ -1,81 +1,79 @@
-import express from "express"
-import cors from "cors"
+import type { Server } from "node:http"
+import { createApp } from "./app"
 import { config } from "./config"
-import { connectDatabase } from "./database/connection"
-import { errorHandler, notFoundHandler } from "./middleware/errorHandler"
-// Importing routes
-import authRoutes from "./routes/auth"
-import dataRoutes from "./routes/data"
-import testRoutes from "./routes/test"
+import { connectDatabase, disconnectDatabase } from "./db/connection"
+import { logger } from "./lib/logger"
+import { closeQueue } from "./queue/analysisQueue"
 
-const app = express()
+async function main(): Promise<void> {
+  await connectDatabase()
 
-// Middleware
-app.use(cors())
-app.use(express.json({ limit: "10mb" }))
-app.use(express.urlencoded({ extended: true, limit: "10mb" }))
-
-// Request logging middleware (development only)
-if (process.env.NODE_ENV === "development") {
-  app.use((req, res, next) => {
-    console.log(`${new Date().toISOString()} - ${req.method} ${req.path}`)
-    next()
+  const app = createApp()
+  const server: Server = app.listen(config.PORT, () => {
+    logger.info(
+      {
+        port: config.PORT,
+        env: config.NODE_ENV,
+        ai: config.aiEnabled ? config.AI_MODEL : "disabled",
+        queue: config.queueEnabled ? "redis" : "inline",
+      },
+      `API listening on http://localhost:${config.PORT}`,
+    )
+    if (!config.aiEnabled) {
+      logger.warn("ANTHROPIC_API_KEY is not set: article analysis will fail until it is configured")
+    }
+    if (!config.queueEnabled && config.isProduction) {
+      logger.warn("REDIS_URL is not set: analysis runs in the API process, which will not survive a restart")
+    }
   })
+
+  registerShutdown(server)
 }
 
-// Routes
-app.use("/", authRoutes)
-app.use("/", dataRoutes)
-app.use("/test", testRoutes)
+/**
+ * Drains in-flight requests before exiting. The previous version closed the database
+ * on SIGINT but left the HTTP server running, so requests mid-flight failed on deploy.
+ */
+function registerShutdown(server: Server): void {
+  let shuttingDown = false
 
-// Basic health check route
-app.get("/", (req, res) => {
-  res.json({
-    message: "Backend App API is running!",
-    version: "1.0.0",
-    timestamp: new Date().toISOString(),
-    endpoints: {
-      auth: ["/register", "/login", "/profile"],
-      data: ["/data", "/data/:id", "/my-data"],
-      voting: ["/vote", "/vote/:itemId", "/my-votes"],
-      test: ["/test/health", "/test/db-test", "/test/stats", "/test/auth-test"],
-    },
-    documentation: {
-      postman: "Import the API collection for testing",
-      curl: "Use the provided cURL examples in README.md",
-    },
-  })
-})
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return
+    shuttingDown = true
+    logger.info({ signal }, "Shutting down")
 
-// Error handling middleware (must be last)
-app.use(notFoundHandler)
-app.use(errorHandler)
+    const forceExit = setTimeout(() => {
+      logger.error("Graceful shutdown timed out; exiting")
+      process.exit(1)
+    }, 15_000)
+    forceExit.unref()
 
-const startServer = async () => {
-  try {
-    // Connect to database
-    await connectDatabase()
-
-    // Start server
-    app.listen(config.PORT, () => {
-      console.log(`🚀 Server is running on port ${config.PORT}`)
-      console.log(`🌍 Environment: ${process.env.NODE_ENV || "development"}`)
-      console.log(`📚 API Documentation: http://localhost:${config.PORT}`)
-      console.log(`🏥 Health Check: http://localhost:${config.PORT}/test/health`)
-
-      if (process.env.NODE_ENV === "development") {
-        console.log(`\n🔧 Development Tools:`)
-        console.log(`   Database Stats: http://localhost:${config.PORT}/test/stats`)
-        console.log(`   DB Connection Test: http://localhost:${config.PORT}/test/db-test`)
-        console.log(`   Seed Database: npm run seed`)
+    server.close(async () => {
+      try {
+        await closeQueue()
+        await disconnectDatabase()
+        clearTimeout(forceExit)
+        process.exit(0)
+      } catch (error) {
+        logger.error({ err: error }, "Error during shutdown")
+        process.exit(1)
       }
     })
-  } catch (error) {
-    console.error("❌ Failed to start server:", error)
-    process.exit(1)
   }
+
+  process.on("SIGTERM", () => void shutdown("SIGTERM"))
+  process.on("SIGINT", () => void shutdown("SIGINT"))
+
+  process.on("unhandledRejection", (reason) => {
+    logger.error({ err: reason }, "Unhandled promise rejection")
+  })
+  process.on("uncaughtException", (error) => {
+    logger.fatal({ err: error }, "Uncaught exception; exiting")
+    process.exit(1)
+  })
 }
 
-startServer()
-
-export default app
+main().catch((error) => {
+  logger.fatal({ err: error }, "Failed to start server")
+  process.exit(1)
+})
