@@ -1,143 +1,147 @@
-import type { Request, Response, NextFunction } from "express"
+import { createHash, timingSafeEqual } from "node:crypto"
+import type { NextFunction, Request, RequestHandler, Response } from "express"
 import jwt from "jsonwebtoken"
-import { User, type IUser } from "../models"
 import { config } from "../config"
+import { ForbiddenError, UnauthorizedError } from "../lib/errors"
+import { ApiKey, ROLE_RANK, User, type ApiScope, type Role } from "../models"
 
-// Extend Express Request interface to include user
-export interface AuthenticatedRequest extends Request {
-  user?: IUser
-  userId?: string
+export interface AccessTokenPayload {
+  sub: string
+  role: Role
+  type: "access"
 }
 
-// JWT verification middleware
-export const authenticateToken = async (
-  req: AuthenticatedRequest,
-  res: Response,
-  next: NextFunction,
-): Promise<void> => {
-  try {
-    const authHeader = req.headers.authorization
-
-    if (!authHeader || !authHeader.startsWith("Bearer ")) {
-      res.status(401).json({
-        success: false,
-        message: "Access token required. Please provide a valid Bearer token.",
-      })
-      return
-    }
-
-    const token = authHeader.substring(7) // Remove "Bearer " prefix
-
-    if (!token) {
-      res.status(401).json({
-        success: false,
-        message: "Access token required",
-      })
-      return
-    }
-
-    // Verify JWT token
-    const decoded = jwt.verify(token, config.JWT_SECRET) as any
-
-    // Find user in database
-    const user = await User.findById(decoded.userId)
-
-    if (!user) {
-      res.status(401).json({
-        success: false,
-        message: "Invalid token: User not found",
-      })
-      return
-    }
-
-    // Add user information to request object
-    req.user = user
-    req.userId = user._id.toString()
-
-    next()
-  } catch (error: any) {
-    console.error("Authentication error:", error)
-
-    // Handle specific JWT errors
-    if (error.name === "JsonWebTokenError") {
-      res.status(401).json({
-        success: false,
-        message: "Invalid token format",
-      })
-      return
-    }
-
-    if (error.name === "TokenExpiredError") {
-      res.status(401).json({
-        success: false,
-        message: "Token has expired. Please login again.",
-      })
-      return
-    }
-
-    if (error.name === "NotBeforeError") {
-      res.status(401).json({
-        success: false,
-        message: "Token not active yet",
-      })
-      return
-    }
-
-    res.status(500).json({
-      success: false,
-      message: "Authentication failed",
-    })
-  }
+function bearerToken(req: Request): string | null {
+  const header = req.headers.authorization
+  if (!header?.startsWith("Bearer ")) return null
+  const token = header.slice(7).trim()
+  return token.length > 0 ? token : null
 }
 
-// Optional authentication middleware (doesn't fail if no token)
-export const optionalAuth = async (req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> => {
+async function resolveUser(token: string) {
+  let payload: AccessTokenPayload
   try {
-    const authHeader = req.headers.authorization
-
-    if (!authHeader || !authHeader.startsWith("Bearer ")) {
-      // No token provided, continue without authentication
-      next()
-      return
-    }
-
-    const token = authHeader.substring(7)
-
-    if (!token) {
-      next()
-      return
-    }
-
-    // Verify JWT token
-    const decoded = jwt.verify(token, config.JWT_SECRET) as any
-    const user = await User.findById(decoded.userId)
-
-    if (user) {
-      req.user = user
-      req.userId = user._id.toString()
-    }
-
-    next()
+    payload = jwt.verify(token, config.JWT_SECRET) as AccessTokenPayload
   } catch (error) {
-    // If token is invalid, continue without authentication
-    console.warn("Optional auth failed:", error)
-    next()
+    if (error instanceof jwt.TokenExpiredError) {
+      throw new UnauthorizedError("Access token expired. Use your refresh token to get a new one.")
+    }
+    throw new UnauthorizedError("Invalid access token")
   }
+
+  if (payload.type !== "access") throw new UnauthorizedError("Invalid access token")
+
+  const user = await User.findById(payload.sub)
+  if (!user) throw new UnauthorizedError("Account no longer exists")
+  if (user.status === "suspended") throw new ForbiddenError("This account is suspended")
+
+  return user
 }
 
-// Role-based authorization middleware (for future use)
-export const requireRole = (roles: string[]) => {
-  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+/** Requires a valid access token. */
+export const authenticate: RequestHandler = (req, _res, next) => {
+  const token = bearerToken(req)
+  if (!token) {
+    next(new UnauthorizedError("Access token required. Send an Authorization: Bearer <token> header."))
+    return
+  }
+  resolveUser(token)
+    .then((user) => {
+      req.user = user
+      next()
+    })
+    .catch(next)
+}
+
+/** Attaches the user when a valid token is present, and never rejects when it isn't. */
+export const optionalAuth: RequestHandler = (req, _res, next) => {
+  const token = bearerToken(req)
+  if (!token) {
+    next()
+    return
+  }
+  resolveUser(token)
+    .then((user) => {
+      req.user = user
+    })
+    .catch(() => undefined)
+    .finally(next)
+}
+
+/**
+ * Role gate. Unlike the previous stub, this actually rejects: it compares against
+ * the role hierarchy so `requireRole("moderator")` also admits admins.
+ */
+export const requireRole =
+  (minimum: Role): RequestHandler =>
+  (req: Request, _res: Response, next: NextFunction) => {
     if (!req.user) {
-      res.status(401).json({
-        success: false,
-        message: "Authentication required",
-      })
+      next(new UnauthorizedError())
+      return
+    }
+    if (ROLE_RANK[req.user.role] < ROLE_RANK[minimum]) {
+      next(new ForbiddenError(`This action requires the ${minimum} role or above`))
+      return
+    }
+    next()
+  }
+
+export function hashApiKey(rawKey: string): string {
+  return createHash("sha256").update(rawKey).digest("hex")
+}
+
+function safeEqualHex(a: string, b: string): boolean {
+  const left = Buffer.from(a, "hex")
+  const right = Buffer.from(b, "hex")
+  return left.length === right.length && timingSafeEqual(left, right)
+}
+
+/**
+ * Authenticates a machine caller via `X-API-Key` and resolves the key's owner,
+ * so downstream handlers can treat it like any other authenticated request.
+ */
+export const apiKeyAuth =
+  (...requiredScopes: ApiScope[]): RequestHandler =>
+  (req, _res, next) => {
+    const header = req.headers["x-api-key"]
+    if (typeof header !== "string" || header.length === 0) {
+      next(new UnauthorizedError("API key required. Send an X-API-Key header."))
       return
     }
 
-    // For now, we don't have roles in our User model
-    // This is a placeholder for future role-based access control
-    next()
+    const keyHash = hashApiKey(header)
+    ApiKey.findOne({ keyHash })
+      .then(async (apiKey) => {
+        if (!apiKey || !safeEqualHex(apiKey.keyHash, keyHash)) throw new UnauthorizedError("Invalid API key")
+        if (apiKey.revokedAt) throw new UnauthorizedError("This API key has been revoked")
+        if (apiKey.expiresAt && apiKey.expiresAt.getTime() < Date.now()) {
+          throw new UnauthorizedError("This API key has expired")
+        }
+        const missing = requiredScopes.filter((scope) => !apiKey.scopes.includes(scope))
+        if (missing.length > 0) throw new ForbiddenError(`API key is missing scope: ${missing.join(", ")}`)
+
+        const owner = await User.findById(apiKey.owner)
+        if (!owner || owner.status === "suspended")
+          throw new ForbiddenError("The key owner's account is not active")
+
+        req.apiKey = apiKey
+        req.user = owner
+        // Fire-and-forget: last-used tracking must never fail the request.
+        void ApiKey.updateOne({ _id: apiKey._id }, { $set: { lastUsedAt: new Date() } }).catch(
+          () => undefined,
+        )
+        next()
+      })
+      .catch(next)
   }
-}
+
+/** Accepts either a bearer token or an API key, whichever the caller supplied. */
+export const authenticateAny =
+  (...scopes: ApiScope[]): RequestHandler =>
+  (req, res, next) => {
+    if (typeof req.headers["x-api-key"] === "string") {
+      apiKeyAuth(...scopes)(req, res, next)
+      return
+    }
+    authenticate(req, res, next)
+  }
